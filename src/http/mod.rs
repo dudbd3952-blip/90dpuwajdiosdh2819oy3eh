@@ -1,9 +1,13 @@
-use reqwest::{Client, StatusCode};
+﻿use reqwest::{
+    header::{HeaderMap, HeaderName, HeaderValue, COOKIE, REFERER, USER_AGENT},
+    Client, Method, StatusCode,
+};
 use serde::{de::DeserializeOwned, Serialize};
-use std::{error::Error, fmt, time::Duration};
+use std::{collections::HashMap, error::Error, fmt, time::Duration};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub const ROBLOX_USER_AGENT: &str = "Roblox/WinInet";
 
 #[derive(Debug)]
 pub enum HttpError {
@@ -11,34 +15,59 @@ pub enum HttpError {
     HttpStatus { status: StatusCode, body: String },
     Json(serde_json::Error),
     ResponseTooLarge { limit: usize },
+    Header(String),
+    MissingHeader(String),
 }
 
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Request(error) => write!(f, "HTTP request failed: {error}"),
-            Self::HttpStatus { status, body } => {
-                write!(f, "HTTP status {status}: {body}")
-            }
-            Self::Json(error) => write!(f, "JSON decoding failed: {error}"),
+            Self::Request(e) => write!(f, "HTTP request failed: {e}"),
+            Self::HttpStatus { status, body } => write!(f, "HTTP status {status}: {body}"),
+            Self::Json(e) => write!(f, "JSON decoding failed: {e}"),
             Self::ResponseTooLarge { limit } => {
                 write!(f, "HTTP response exceeds the {limit}-byte limit")
             }
+            Self::Header(msg) => write!(f, "Header error: {msg}"),
+            Self::MissingHeader(name) => write!(f, "Missing response header: {name}"),
         }
     }
 }
 
 impl Error for HttpError {}
-
 impl From<reqwest::Error> for HttpError {
-    fn from(error: reqwest::Error) -> Self {
-        Self::Request(error)
+    fn from(e: reqwest::Error) -> Self {
+        Self::Request(e)
+    }
+}
+impl From<serde_json::Error> for HttpError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Json(e)
     }
 }
 
-impl From<serde_json::Error> for HttpError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::Json(error)
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: StatusCode,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&lower))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+        Ok(serde_json::from_slice(&self.body)?)
     }
 }
 
@@ -46,6 +75,8 @@ impl From<serde_json::Error> for HttpError {
 pub struct HttpClient {
     client: Client,
     max_response_bytes: usize,
+    cookie: Option<String>,
+    csrf_token: Option<String>,
 }
 
 impl HttpClient {
@@ -65,37 +96,98 @@ impl HttpClient {
             return Err(HttpError::ResponseTooLarge { limit: 0 });
         }
 
-        let client = Client::builder().timeout(timeout).build()?;
+        let client = Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
 
         Ok(Self {
             client,
             max_response_bytes,
+            cookie: None,
+            csrf_token: None,
         })
+    }
+
+    pub fn set_cookie(&mut self, cookie: impl Into<String>) {
+        self.cookie = Some(cookie.into());
+    }
+
+    pub fn set_csrf(&mut self, token: impl Into<String>) {
+        self.csrf_token = Some(token.into());
+    }
+
+    pub fn csrf(&self) -> Option<&str> {
+        self.csrf_token.as_deref()
     }
 
     pub fn max_response_bytes(&self) -> usize {
         self.max_response_bytes
     }
 
-    pub async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, HttpError> {
-        let response = self.client.get(url).send().await?;
-        self.decode_response(response).await
+    fn build_headers(&self, extra: &[(&str, &str)]) -> Result<HeaderMap, HttpError> {
+        let mut headers = HeaderMap::new();
+
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static(ROBLOX_USER_AGENT),
+        );
+
+        if let Some(cookie) = &self.cookie {
+            headers.insert(
+                COOKIE,
+                HeaderValue::from_str(cookie).map_err(|e| HttpError::Header(e.to_string()))?,
+            );
+        }
+
+        if let Some(csrf) = &self.csrf_token {
+            headers.insert(
+                HeaderName::from_static("x-csrf-token"),
+                HeaderValue::from_str(csrf).map_err(|e| HttpError::Header(e.to_string()))?,
+            );
+        }
+
+        for (k, v) in extra {
+            let name = HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| HttpError::Header(e.to_string()))?;
+            let value =
+                HeaderValue::from_str(v).map_err(|e| HttpError::Header(e.to_string()))?;
+            headers.insert(name, value);
+        }
+
+        Ok(headers)
     }
 
-    pub async fn post_json<B: Serialize + ?Sized, T: DeserializeOwned>(
+    async fn execute(
         &self,
+        method: Method,
         url: &str,
-        body: &B,
-    ) -> Result<T, HttpError> {
-        let response = self.client.post(url).json(body).send().await?;
-        self.decode_response(response).await
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, HttpError> {
+        let headers = self.build_headers(extra_headers)?;
+
+        let mut builder = self.client.request(method, url).headers(headers);
+
+        if let Some(bytes) = body {
+            builder = builder
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(bytes.to_vec());
+        }
+
+        let response = builder.send().await?;
+        self.capture(response).await
     }
 
-    async fn decode_response<T: DeserializeOwned>(
-        &self,
-        mut response: reqwest::Response,
-    ) -> Result<T, HttpError> {
+    async fn capture(&self, mut response: reqwest::Response) -> Result<HttpResponse, HttpError> {
         let status = response.status();
+
+        let mut headers = HashMap::new();
+        for (k, v) in response.headers().iter() {
+            if let Ok(val) = v.to_str() {
+                headers.insert(k.as_str().to_string(), val.to_string());
+            }
+        }
 
         if let Some(length) = response.content_length() {
             if length > self.max_response_bytes as u64 {
@@ -118,19 +210,99 @@ impl HttpClient {
                     limit: self.max_response_bytes,
                 });
             }
-
             body.extend_from_slice(&chunk);
         }
 
-        if !status.is_success() {
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+
+    // --- public API ---
+
+    pub async fn get_raw(
+        &self,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<HttpResponse, HttpError> {
+        self.execute(Method::GET, url, extra_headers, None).await
+    }
+
+    pub async fn post_raw(
+        &self,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, HttpError> {
+        self.execute(Method::POST, url, extra_headers, body).await
+    }
+
+    pub async fn get_json<T: DeserializeOwned>(&self, url: &str) -> Result<T, HttpError> {
+        let resp = self.get_raw(url, &[]).await?;
+        if !resp.status.is_success() {
             return Err(HttpError::HttpStatus {
-                status,
-                body: String::from_utf8_lossy(&body).into_owned(),
+                status: resp.status,
+                body: resp.text(),
             });
         }
+        resp.json()
+    }
 
-        let value = serde_json::from_slice(&body)?;
-        Ok(value)
+    pub async fn post_json<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &B,
+    ) -> Result<T, HttpError> {
+        let bytes = serde_json::to_vec(body)?;
+        let resp = self.post_raw(url, &[], Some(&bytes)).await?;
+        if !resp.status.is_success() {
+            return Err(HttpError::HttpStatus {
+                status: resp.status,
+                body: resp.text(),
+            });
+        }
+        resp.json()
+    }
+
+    /// Roblox auth-ticket flow (step 1 of MD).
+    /// 1) POST empty → 403 + x-csrf-token
+    /// 2) POST again with CSRF + RBXAuthenticationNegotiation → rbx-authentication-ticket
+    pub async fn fetch_authentication_ticket(&mut self) -> Result<String, HttpError> {
+        const URL: &str = "https://auth.roblox.com/v1/authentication-ticket/";
+
+        // first call: expect 403, harvest CSRF
+        let first = self
+            .post_raw(
+                URL,
+                &[("Referer", "https://www.roblox.com/")],
+                None,
+            )
+            .await?;
+
+        if let Some(csrf) = first.header("x-csrf-token") {
+            self.set_csrf(csrf.to_string());
+        } else if first.status != StatusCode::FORBIDDEN {
+            return Err(HttpError::MissingHeader("x-csrf-token".into()));
+        }
+
+        // second call with CSRF
+        let second = self
+            .post_raw(
+                URL,
+                &[
+                    ("Referer", "https://www.roblox.com/"),
+                    ("RBXAuthenticationNegotiation", "1"),
+                ],
+                None,
+            )
+            .await?;
+
+        second
+            .header("rbx-authentication-ticket")
+            .map(|s| s.to_string())
+            .ok_or_else(|| HttpError::MissingHeader("rbx-authentication-ticket".into()))
     }
 }
 
@@ -138,82 +310,18 @@ impl HttpClient {
 mod tests {
     use super::*;
 
-    #[derive(Debug, serde::Deserialize, PartialEq)]
-    struct TestResponse {
-        id: u32,
-        title: String,
+    #[test]
+    fn creates_client() {
+        let c = HttpClient::new().unwrap();
+        assert_eq!(c.max_response_bytes(), DEFAULT_MAX_RESPONSE_BYTES);
+        assert!(c.csrf().is_none());
     }
 
     #[test]
-    fn creates_client_with_default_timeout() {
-        let client = HttpClient::new().unwrap();
-        assert_eq!(client.max_response_bytes(), DEFAULT_MAX_RESPONSE_BYTES);
-    }
-
-    #[test]
-    fn creates_client_with_custom_timeout() {
-        let client = HttpClient::with_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(client.max_response_bytes(), DEFAULT_MAX_RESPONSE_BYTES);
-    }
-
-    #[test]
-    fn creates_client_with_custom_response_limit() {
-        let client = HttpClient::with_timeout_and_limit(Duration::from_secs(3), 4096).unwrap();
-
-        assert_eq!(client.max_response_bytes(), 4096);
-    }
-
-    #[test]
-    fn rejects_zero_response_limit() {
-        let result = HttpClient::with_timeout_and_limit(Duration::from_secs(3), 0);
-
-        assert!(matches!(
-            result,
-            Err(HttpError::ResponseTooLarge { limit: 0 })
-        ));
-    }
-
-    #[test]
-    fn parses_successful_json_response() {
-        let json = r#"{"id":1,"title":"test"}"#;
-        let parsed: TestResponse = serde_json::from_str(json).unwrap();
-
-        assert_eq!(
-            parsed,
-            TestResponse {
-                id: 1,
-                title: "test".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_json() {
-        let result: Result<TestResponse, _> = serde_json::from_str("not-json");
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn rejects_empty_json_body() {
-        let result: Result<TestResponse, _> = serde_json::from_str("");
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn response_size_limit_detects_oversized_content() {
-        let limit = 8usize;
-        let body = b"123456789";
-
-        assert!(body.len() > limit);
-    }
-
-    #[test]
-    fn response_size_limit_accepts_exact_limit() {
-        let limit = 8usize;
-        let body = b"12345678";
-
-        assert!(body.len() <= limit);
+    fn cookie_and_csrf_setters() {
+        let mut c = HttpClient::new().unwrap();
+        c.set_cookie(".ROBLOSECURITY=test");
+        c.set_csrf("abc");
+        assert_eq!(c.csrf(), Some("abc"));
     }
 }

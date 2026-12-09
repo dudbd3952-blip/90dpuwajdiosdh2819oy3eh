@@ -1,9 +1,10 @@
-mod config;
+﻿mod config;
 mod diagnostics;
 mod engine;
 mod handler;
 pub mod http;
 mod network;
+mod roblox;
 pub mod runtime;
 mod transport;
 
@@ -126,6 +127,7 @@ fn process_queued_packet(
 
     processed
 }
+
 fn run_http_get(url: &str) -> Result<(), String> {
     println!("HTTP GET: {url}");
 
@@ -151,6 +153,67 @@ fn run_http_get(url: &str) -> Result<(), String> {
     }
 }
 
+fn run_roblox_join(cookie: &str, place_id: u64) -> Result<(), String> {
+    println!("Roblox join: placeId={place_id}");
+
+    let runtime = tokio::runtime::Runtime::new()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+
+    let result = runtime.block_on(roblox::join::obtain_join_script(cookie, place_id));
+
+    match result {
+        Ok((auth_ticket, info)) => {
+            println!("authentication-ticket obtained (len={})", auth_ticket.len());
+            println!("=== joinScript ===");
+            if let Some(addr) = &info.udmux_address {
+                println!("Udmux: {addr}:{}", info.udmux_port.unwrap_or(0));
+            }
+            if let Some(addr) = &info.machine_address {
+                println!("RCC MachineAddress: {addr}");
+            }
+            if let Some(port) = info.net_stack_port {
+                println!("NetStackPort: {port}");
+            }
+            if let Some(tok) = &info.net_stack_token_value {
+                let preview = &tok[..tok.len().min(16)];
+                println!("NetStackTokenValue: {preview}...");
+            }
+            if let Some(caps) = &info.net_stack_config {
+                println!("NetStackConfig/caps: {caps}");
+            }
+            if let Some(t) = &info.token_value {
+                let preview = &t[..t.len().min(16)];
+                println!("TokenValue: {preview}...");
+            }
+            if let Some(ct) = &info.client_ticket {
+                let preview = &ct[..ct.len().min(24)];
+                println!("ClientTicket: {preview}...");
+            }
+            if let Some(sid) = &info.session_id {
+                println!("SessionId: {sid}");
+            }
+            if let Some(jid) = &info.job_id {
+                println!("JobId: {jid}");
+            }
+            if let Some(uid) = info.user_id {
+                println!("UserId: {uid}");
+            }
+            if let Some(name) = &info.user_name {
+                println!("UserName: {name}");
+            }
+            if let Some(ver) = &info.rcc_version {
+                println!("RccVersion: {ver}");
+            }
+            if let Some(obj) = info.raw.as_object() {
+                let keys: Vec<_> = obj.keys().collect();
+                println!("(raw joinScript keys: {keys:?})");
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("join failed: {e}")),
+    }
+}
+
 fn print_help() {
     println!("Rove-RS v{}", env!("CARGO_PKG_VERSION"));
     println!("Usage: rove-rs.exe [OPTIONS]");
@@ -166,6 +229,8 @@ fn print_help() {
     println!("  --http-get=<URL>              Equivalent HTTP GET syntax");
     println!("  --run-for-seconds <N>         Stop after N seconds");
     println!("  --run-for-seconds=<N>         Equivalent duration syntax");
+    println!("  --cookie <ROBLOSECURITY>      .ROBLOSECURITY cookie value");
+    println!("  --place-id <ID>               PlaceId to join");
     println!("  --help, -h                    Show this help");
     println!();
     println!("Default queue capacity: 64 packets");
@@ -272,8 +337,6 @@ fn run_udp(
             break;
         }
 
-        // Drain queued packets before receiving more. This also works
-        // correctly when the configured queue capacity is only one.
         while process_queued_packet(&mut runtime, &mut handler, network) {}
 
         if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -298,16 +361,13 @@ fn run_udp(
         }
     }
 
-    // Process all packets already accepted into the queue.
     while process_queued_packet(&mut runtime, &mut handler, network) {}
 
-    // Close the active local session.
     if let Some(peer) = network.peer() {
         let _ = network.begin_disconnect(peer);
         let _ = network.finish_disconnect(peer);
     }
 
-    // Explicitly close the UDP socket.
     runtime.shutdown();
 
     if shutdown.load(Ordering::SeqCst) {
@@ -372,6 +432,16 @@ fn main() {
             eprintln!("{error}");
             std::process::exit(1);
         }
+    }
+
+    if let (Some(cookie), Some(place_id)) = (config.roblox_cookie.as_deref(), config.place_id) {
+        if let Err(error) = run_roblox_join(cookie, place_id) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    } else if config.roblox_cookie.is_some() || config.place_id.is_some() {
+        eprintln!("Both --cookie and --place-id are required for Roblox join.");
+        std::process::exit(2);
     }
 
     if config.bind_address.is_some() {
