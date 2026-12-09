@@ -153,6 +153,13 @@ fn run_http_get(url: &str) -> Result<(), String> {
     }
 }
 
+
+fn run_roblox_probe(cookie: &str, place_id: u64) -> Result<(), String> {
+    println!("Roblox UDMUX probe: placeId={place_id}");
+    let runtime = tokio::runtime::Runtime::new()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    runtime.block_on(roblox::probe::probe_udmux(cookie, place_id))
+}
 fn run_roblox_join(cookie: &str, place_id: u64) -> Result<(), String> {
     println!("Roblox join: placeId={place_id}");
 
@@ -204,6 +211,7 @@ fn run_roblox_join(cookie: &str, place_id: u64) -> Result<(), String> {
             if let Some(ver) = &info.rcc_version {
                 println!("RccVersion: {ver}");
             }
+            crate::roblox::crypto_decode::dump_join_crypto(&info);
             if let Some(obj) = info.raw.as_object() {
                 let keys: Vec<_> = obj.keys().collect();
                 println!("(raw joinScript keys: {keys:?})");
@@ -434,8 +442,14 @@ fn main() {
         }
     }
 
+    let probe = std::env::args().any(|a| a == "--probe");
     if let (Some(cookie), Some(place_id)) = (config.roblox_cookie.as_deref(), config.place_id) {
-        if let Err(error) = run_roblox_join(cookie, place_id) {
+        let result = if probe {
+            run_roblox_probe(cookie, place_id)
+        } else {
+            run_roblox_join(cookie, place_id)
+        };
+        if let Err(error) = result {
             eprintln!("{error}");
             std::process::exit(1);
         }
@@ -473,3 +487,6 @@ fn main() {
         println!("Shutdown complete.");
     }
 }
+
+
+

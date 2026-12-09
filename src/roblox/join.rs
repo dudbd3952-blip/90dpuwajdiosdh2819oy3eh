@@ -2,6 +2,7 @@
 //! CSRF → authentication-ticket → join-game poll → joinScript.
 
 use crate::http::{HttpClient, HttpError};
+use super::crypto::generate_client_public_key_data;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -172,7 +173,7 @@ pub async fn obtain_join_script(
     let body = JoinGameRequest {
         place_id,
         is_teleport: false,
-        client_public_key_data: None, // X25519 later
+        client_public_key_data: Some(generate_client_public_key_data().0),
     };
     let body_bytes = serde_json::to_vec(&body).map_err(HttpError::from)?;
 
@@ -231,3 +232,4 @@ pub async fn obtain_join_script(
 
     Err(JoinError::Timeout)
 }
+

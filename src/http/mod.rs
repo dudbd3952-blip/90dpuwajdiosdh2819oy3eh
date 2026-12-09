@@ -276,14 +276,25 @@ impl HttpClient {
         let first = self
             .post_raw(
                 URL,
-                &[("Referer", "https://www.roblox.com/")],
-                None,
+                &[
+                    ("Referer", "https://www.roblox.com/"),
+                    ("Origin", "https://www.roblox.com"),
+                    ("Content-Type", "application/json"),
+                ],
+                Some(b""),
             )
             .await?;
 
+        eprintln!(
+            "[auth] first status={} headers={:?}",
+            first.status,
+            first.headers.keys().collect::<Vec<_>>()
+        );
         if let Some(csrf) = first.header("x-csrf-token") {
+            eprintln!("[auth] csrf len={}", csrf.len());
             self.set_csrf(csrf.to_string());
-        } else if first.status != StatusCode::FORBIDDEN {
+        } else {
+            eprintln!("[auth] no x-csrf-token, body={}", first.text());
             return Err(HttpError::MissingHeader("x-csrf-token".into()));
         }
 
@@ -293,16 +304,32 @@ impl HttpClient {
                 URL,
                 &[
                     ("Referer", "https://www.roblox.com/"),
+                    ("Origin", "https://www.roblox.com"),
                     ("RBXAuthenticationNegotiation", "1"),
+                    ("Content-Type", "application/json"),
                 ],
-                None,
+                Some(b""),
             )
             .await?;
 
-        second
-            .header("rbx-authentication-ticket")
-            .map(|s| s.to_string())
-            .ok_or_else(|| HttpError::MissingHeader("rbx-authentication-ticket".into()))
+        eprintln!(
+            "[auth] second status={} headers={:?}",
+            second.status,
+            second.headers.keys().collect::<Vec<_>>()
+        );
+        if let Some(t) = second.header("rbx-authentication-ticket") {
+            eprintln!("[auth] ticket len={}", t.len());
+            return Ok(t.to_string());
+        }
+        // fallback: case variants
+        for (k, v) in &second.headers {
+            if k.eq_ignore_ascii_case("rbx-authentication-ticket") {
+                eprintln!("[auth] ticket via fallback key={} len={}", k, v.len());
+                return Ok(v.clone());
+            }
+        }
+        eprintln!("[auth] second body={}", second.text());
+        Err(HttpError::MissingHeader("rbx-authentication-ticket".into()))
     }
 }
 
@@ -325,3 +352,4 @@ mod tests {
         assert_eq!(c.csrf(), Some("abc"));
     }
 }
+

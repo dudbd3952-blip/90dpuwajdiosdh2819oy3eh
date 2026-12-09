@@ -99,6 +99,7 @@ impl Config {
                 }
 
                 "--help" | "-h" => {}
+                "--probe" => {}
 
                 value if value.starts_with("--queue-capacity=") => {
                     let value = &value["--queue-capacity=".len()..];
@@ -205,3 +206,4 @@ mod tests {
         assert_eq!(c.place_id, Some(42));
     }
 }
+
