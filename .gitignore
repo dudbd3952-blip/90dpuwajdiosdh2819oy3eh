@@ -1,0 +1,32 @@
+# build
+target/
+**/target/
+build/
+dist/
+out/
+
+# deps
+node_modules/
+vendor/
+
+# secrets / local
+.env
+.env.*
+*.pem
+*.key
+.ROBLOSECURITY
+cookies/
+*.cookie
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# logs / temp
+*.log
+*.tmp
+*.bak
